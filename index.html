@@ -1,0 +1,377 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<title>Четыре полосы</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+*{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent}
+html,body{width:100%;height:100%;overflow:hidden;background:#171a1d;color:#eef0ee;
+  font-family:"Segoe UI",Roboto,-apple-system,sans-serif;touch-action:none;user-select:none;-webkit-user-select:none}
+#game{position:fixed;inset:0;width:100%;height:100%;display:block}
+.hud{position:fixed;left:0;right:0;text-align:center;pointer-events:none;font-variant-numeric:tabular-nums;
+  top:calc(env(safe-area-inset-top,0px) + var(--tg-safe-area-inset-top,0px) + var(--tg-content-safe-area-inset-top,0px) + 10px);
+  text-shadow:0 2px 8px #000a}
+#score{font-size:64px;font-weight:800;line-height:1}
+#best{font-size:14px;color:#aab0b3;margin-top:4px}
+#toast{position:fixed;top:30%;left:0;right:0;text-align:center;font-size:30px;font-weight:800;font-style:italic;
+  letter-spacing:2px;color:#f2c14e;opacity:0;pointer-events:none;text-shadow:0 2px 10px #000}
+#toast.on{animation:toast 1.2s ease-out}
+@keyframes toast{0%{opacity:0;transform:scale(.8)}15%,70%{opacity:1;transform:scale(1)}100%{opacity:0;transform:translateY(-16px)}}
+.screen{position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;
+  background:#0f1113d9;padding:24px;text-align:center}
+.screen[hidden]{display:none}
+h1{font-size:32px}
+p{color:#aab0b3;line-height:1.5}
+#final{font-size:88px;font-weight:800;line-height:1;font-variant-numeric:tabular-nums}
+button{width:100%;max-width:300px;padding:18px;border:0;border-radius:12px;font-family:inherit;font-weight:700;font-size:19px;
+  background:#f2c14e;color:#17140a;cursor:pointer}
+button.alt{background:transparent;color:#eef0ee;border:2px solid #4a5055}
+button:active{transform:scale(.97)}
+button:focus-visible{outline:3px solid #fff;outline-offset:3px}
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<div class="hud"><div id="score">0</div><div id="best">Рекорд: 0</div></div>
+<div id="toast">SPEED UP!</div>
+
+<div class="screen" id="start">
+  <h1>Четыре полосы</h1>
+  <p>Тап слева или справа: на полосу в эту сторону.<br>Слева встречка. На масле тапайте дважды.<br>На компьютере: стрелки или A и D.</p>
+  <button id="play">Поехали</button>
+</div>
+
+<div class="screen" id="over" hidden>
+  <h1>Авария</h1>
+  <div id="final">0</div>
+  <p id="overBest"></p>
+  <button id="again">Заново</button>
+  <button id="share" class="alt">Бросить вызов</button>
+</div>
+
+<script>
+'use strict';
+// Замените на прямую ссылку вашего Mini App
+const APP_URL = 'https://t.me/your_bot/your_app';
+const tg = window.Telegram && window.Telegram.WebApp;
+const tgAt = v => tg && tg.isVersionAtLeast && tg.isVersionAtLeast(v);
+if (tg) {
+  tg.ready(); tg.expand();
+  if (tgAt('6.1')) { tg.setHeaderColor('#171a1d'); tg.setBackgroundColor('#171a1d'); }
+  if (tgAt('7.7')) tg.disableVerticalSwipes();
+}
+function haptic(type, value) {
+  if (!tgAt('6.1')) return;
+  if (type === 'impact') tg.HapticFeedback.impactOccurred(value);
+  else tg.HapticFeedback.notificationOccurred(value);
+}
+const $ = id => document.getElementById(id);
+const canvas = $('game'), ctx = canvas.getContext('2d');
+
+const MAX_LEVEL = 11;          // с 235 очков скорость уже не растёт
+const K_SAME = 0.75, K_ONCOMING = 1.3;
+const KINDS = {
+  double: { label: 'x2', name: 'Очки x2', color: '#f2c14e', time: 12 },
+  fast:   { label: '»',  name: 'Скорость x2', color: '#e0714f', time: 15 },
+  slow:   { label: '½',  name: 'Замедление', color: '#6fa8dc', time: 15 }
+};
+
+let W, H, roadW, roadX, laneW, carW, carH;
+let state = 'start', score = 0, level = 0, lane = 2, carX = 0;
+let cars = [], items = [], streaks = [], fx = {};
+let dist = 0, nextAt = 0, safe = 2, boostIn = 8, oilIn = 10, armed = null, shake = 0, last = 0, overTimer;
+let best = 0;
+try { best = Number(localStorage.getItem('fourLanesBest')) || 0; } catch (e) {}
+
+const laneX = l => roadX + laneW * (l + 0.5);
+const playerY = () => H - carH - Math.max(48, H * 0.09);
+const limit = () => H * 0.45 * Math.pow(1.13, MAX_LEVEL);
+function speed() {
+  const base = H * 0.45 * Math.pow(1.13, Math.min(level, MAX_LEVEL));
+  return Math.min(limit(), base * (fx.fast > 0 ? 2 : 1)) * (fx.slow > 0 ? 0.5 : 1);
+}
+// y объекта: at — точка пути, где он поравняется с игроком
+const posY = o => playerY() - (o.at - dist) * o.k;
+const rowGap = () => carH * 2.8 + speed() * Math.max(0.45, 0.65 * Math.pow(0.96, level));
+
+function resize() {
+  const oldH = H;
+  W = innerWidth; H = innerHeight;
+  const dpr = Math.min(devicePixelRatio || 1, 3);
+  canvas.width = Math.round(W * dpr); canvas.height = Math.round(H * dpr);
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  roadW = Math.min(W * 0.94, 460, H * 0.75);
+  roadX = (W - roadW) / 2;
+  laneW = roadW / 4;
+  carW = Math.min(laneW * 0.62, H * 0.065);
+  carH = carW * 1.8;
+  carX = laneX(lane);
+  if (oldH) {
+    const r = H / oldH;
+    dist *= r; nextAt *= r;
+    cars.concat(items).forEach(o => o.at *= r);
+  }
+}
+
+/* Ряд за рядом строится "безопасный коридор": он смещается максимум на одну
+   полосу, и ни прежнюю, ни новую его полосу машины в этом ряду не занимают. */
+function spawnRow() {
+  const prev = safe;
+  safe = Math.max(0, Math.min(3, safe + (Math.random() * 3 | 0) - 1));
+  const free = [0, 1, 2, 3].filter(l => l !== prev && l !== safe).sort(() => Math.random() - 0.5);
+  const row = [];
+  for (const l of free.slice(0, Math.random() < 0.4 ? 2 : 1)) {
+    const c = { at: nextAt, lane: l, lx: l, k: l < 2 ? K_ONCOMING : K_SAME, row, keep: [prev, safe],
+      turn: Math.random() < 0.35, blink: 0, passed: false,
+      color: ['#b8483e', '#4f7396', '#8b9296', '#c7c3b8'][Math.random() * 4 | 0] };
+    row.push(c); cars.push(c);
+  }
+  const gap = rowGap();
+  // бусты и масло лежат на асфальте между рядами
+  if (boostIn <= 0) {
+    const types = level < MAX_LEVEL ? ['double', 'fast', 'slow'] : ['double', 'slow'];
+    items.push({ at: nextAt - gap / 2, lane: safe, k: 1, type: types[Math.random() * types.length | 0] });
+    boostIn = 9 + Math.random() * 7;
+  } else if (oilIn <= 0) {
+    items.push({ at: nextAt - gap / 2, lane: Math.random() * 4 | 0, k: 1, type: 'oil' });
+    oilIn = 11 + Math.random() * 8;
+  }
+  nextAt += gap + Math.random() * carH;
+}
+
+function reset() {
+  clearTimeout(overTimer);
+  score = level = shake = dist = 0;
+  lane = safe = 2; boostIn = 8; oilIn = 12; armed = null;
+  cars = []; items = []; streaks = []; fx = {};
+  nextAt = H;
+  carX = laneX(lane);
+  $('score').textContent = 0;
+  $('best').textContent = 'Рекорд: ' + best;
+  $('toast').classList.remove('on');
+  $('start').hidden = $('over').hidden = true;
+  state = 'play';
+}
+
+function toast(text) {
+  const t = $('toast');
+  t.textContent = text;
+  t.classList.remove('on'); void t.offsetWidth; t.classList.add('on');
+}
+
+function steer(d) {
+  if (state !== 'play' || lane + d < 0 || lane + d > 3) return;
+  haptic('impact', 'light');
+  // на масле нужен двойной тап в одну сторону
+  if (fx.oil > 0 && !(armed && armed.d === d && performance.now() - armed.t < 900)) {
+    armed = { d, t: performance.now() };
+    return;
+  }
+  armed = null;
+  lane += d;
+}
+
+function addPoint() {
+  score += fx.double > 0 ? 2 : 1;
+  $('score').textContent = score;
+  if (score > best) {
+    best = score;
+    $('best').textContent = 'Рекорд: ' + best;
+    try { localStorage.setItem('fourLanesBest', best); } catch (e) {}
+  }
+  const now = Math.floor(score / 20);
+  if (now > level) {
+    level = now;
+    if (level <= MAX_LEVEL) { toast('SPEED UP!'); haptic('notify', 'success'); }
+  }
+}
+
+function take(type) {
+  if (type === 'oil') {
+    fx.oil = 5 + Math.random() * 5; armed = null;
+    toast('МАСЛО!'); haptic('impact', 'heavy');
+    return;
+  }
+  fx[type] = KINDS[type].time;
+  if (type === 'slow') fx.fast = 0;
+  if (type === 'fast') {
+    fx.slow = 0;
+    // перестраиваем ещё не показанные ряды под новую скорость
+    cars = cars.filter(c => posY(c) + carH > 0);
+    items = items.filter(i => posY(i) > 0);
+    nextAt = Math.max(dist + H, ...cars.map(c => c.at + rowGap()));
+  }
+  toast(KINDS[type].name); haptic('impact', 'medium');
+}
+
+function crash() {
+  state = 'over'; shake = 1;
+  haptic('notify', 'error');
+  overTimer = setTimeout(() => {
+    $('final').textContent = score;
+    $('overBest').textContent = 'Лучший рекорд: ' + best;
+    $('over').hidden = false;
+  }, 450);
+}
+
+const touches = (x, y) => Math.abs(x - carX) < carW * 0.88 &&
+  y + carH - 4 > playerY() + 5 && y + 4 < playerY() + carH - 5;
+
+function update(dt) {
+  for (const key in fx) fx[key] = Math.max(0, fx[key] - dt);
+  boostIn -= dt; oilIn -= dt;
+  carX += (laneX(lane) - carX) * (1 - Math.exp(-24 * dt));
+  const v = speed();
+  dist += v * dt;
+  while (nextAt - dist < (playerY() + carH * 2) / K_SAME) spawnRow();
+
+  for (const c of cars) {
+    // перестроение: сначала поворотник, потом манёвр; коридор не занимаем
+    if (c.turn && posY(c) > 0 && (c.at - dist) / v > 0.8) {
+      c.turn = false;
+      const to = c.lane ^ 1; // соседняя полоса того же направления
+      if (!c.keep.includes(to) && !c.row.some(o => o !== c && o.lane === to)) {
+        c.lane = to; c.blink = 0.35;
+      }
+    }
+    if (c.blink > 0) c.blink -= dt;
+    else c.lx += (c.lane - c.lx) * (1 - Math.exp(-10 * dt));
+    const y = posY(c);
+    if (touches(laneX(c.lx), y)) { crash(); return; }
+    if (!c.passed && y > playerY() + carH) { c.passed = true; addPoint(); }
+  }
+  items = items.filter(i => {
+    if (!touches(laneX(i.lane), posY(i))) return posY(i) < H;
+    take(i.type);
+    return false;
+  });
+  cars = cars.filter(c => posY(c) < H + 20);
+
+  if (level > 0 && Math.random() < dt * Math.min(level, 5) * 9) {
+    const edge = Math.random() * Math.max(10, roadX);
+    streaks.push({ x: Math.random() < 0.5 ? edge : W - edge, y: -90, len: 35 + Math.random() * 55 });
+  }
+  streaks.forEach(s => s.y += v * 2 * dt);
+  streaks = streaks.filter(s => s.y < H);
+}
+
+function box(x, y, w, h, r, color) {
+  r = Math.min(r, w / 2, h / 2);
+  ctx.fillStyle = color;
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.fill();
+}
+
+function drawCar(x, y, angle, body) {
+  const w = carW, h = carH;
+  ctx.save();
+  ctx.translate(x, y + h / 2); ctx.rotate(angle);
+  for (const sx of [-1, 1]) for (const sy of [-0.3, 0.28])
+    box(sx * w / 2 - w * 0.09, sy * h - h * 0.1, w * 0.18, h * 0.2, 4, '#08090a');
+  box(-w / 2, -h / 2, w, h, w * 0.26, body);
+  box(-w * 0.37, -h * 0.22, w * 0.74, h * 0.2, 6, '#1d252c');
+  box(-w * 0.37, h * 0.17, w * 0.74, h * 0.13, 5, '#1d252c');
+  for (const sx of [-0.36, 0.14]) {
+    box(w * sx, -h / 2 + 3, w * 0.22, 4, 2, '#fff6d5');
+    box(w * sx, h / 2 - 7, w * 0.22, 4, 2, '#e2362b');
+  }
+  ctx.restore();
+}
+
+function draw() {
+  ctx.fillStyle = '#171a1d'; ctx.fillRect(0, 0, W, H);
+  ctx.save();
+  if (shake > 0) ctx.translate((Math.random() - 0.5) * 18 * shake, (Math.random() - 0.5) * 18 * shake);
+  ctx.fillStyle = '#2c3034'; ctx.fillRect(roadX, -20, roadW, H + 40);
+  ctx.fillStyle = '#d6d8d5';
+  ctx.fillRect(roadX + 3, -20, 3, H + 40);
+  ctx.fillRect(roadX + roadW - 6, -20, 3, H + 40);
+  for (let y = dist % 96 - 96; y < H + 20; y += 96)
+    for (const n of [1, 3]) ctx.fillRect(roadX + laneW * n - 2, y, 4, 48);
+  ctx.fillStyle = '#d9a93a';
+  ctx.fillRect(W / 2 - 5, -20, 3, H + 40); ctx.fillRect(W / 2 + 2, -20, 3, H + 40);
+
+  for (const i of items) {
+    const x = laneX(i.lane), y = posY(i) + carH / 2;
+    ctx.beginPath();
+    if (i.type === 'oil') {
+      ctx.fillStyle = '#08090b';
+      ctx.ellipse(x, y, carW * 0.65, carH * 0.4, 0.3, 0, 7); ctx.fill();
+      ctx.strokeStyle = '#6d7785'; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.ellipse(x, y, carW * 0.4, carH * 0.22, 0.3, 3, 4.8); ctx.stroke();
+    } else {
+      ctx.fillStyle = KINDS[i.type].color;
+      ctx.arc(x, y, carW * 0.55, 0, 7); ctx.fill();
+      ctx.fillStyle = '#17140a';
+      ctx.font = `800 ${carW * 0.65}px sans-serif`;
+      ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      ctx.fillText(KINDS[i.type].label, x, y);
+    }
+  }
+  for (const c of cars) {
+    const x = laneX(c.lx), y = posY(c);
+    if (y + carH < 0) continue;
+    drawCar(x, y, c.lane < 2 ? Math.PI : 0, c.color);
+    const side = Math.sign(c.lane - c.lx);
+    if (side && performance.now() % 240 < 140) box(x + side * carW * 0.55 - 4, y + carH / 2 - 4, 8, 8, 4, '#ffb000');
+  }
+  const tilt = Math.max(-0.2, Math.min(0.2, (laneX(lane) - carX) / laneW * 0.32));
+  drawCar(carX, playerY(), tilt, '#f2c14e');
+  if (armed && performance.now() - armed.t < 900)
+    box(carX + armed.d * carW * 0.8 - 5, playerY() + carH / 2 - 5, 10, 10, 5, '#fff');
+
+  ctx.fillStyle = '#ffffff3d';
+  for (const s of streaks) ctx.fillRect(s.x, s.y, 2, s.len);
+  ctx.restore();
+
+  // активные эффекты с таймерами
+  ctx.font = '700 14px sans-serif'; ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
+  Object.keys(fx).filter(k => fx[k] > 0).forEach((k, n) => {
+    const info = KINDS[k] || { name: 'Масло: 2 тапа', color: '#c4cad3' };
+    const y = H - 30 - n * 24;
+    box(8, y - 11, 150, 22, 6, '#000b');
+    ctx.fillStyle = info.color;
+    ctx.fillText(`${info.name} ${Math.ceil(fx[k])}с`, 16, y);
+  });
+}
+
+function frame(t) {
+  const dt = Math.min((t - last) / 1000 || 0, 1 / 30);
+  last = t;
+  if (state === 'play') {
+    const steps = Math.max(1, Math.ceil(speed() * K_ONCOMING * dt / (carH * 0.25)));
+    for (let i = 0; i < steps && state === 'play'; i++) update(dt / steps);
+  }
+  shake = Math.max(0, shake - dt * 3);
+  draw();
+  requestAnimationFrame(frame);
+}
+
+addEventListener('pointerdown', e => {
+  if (!e.target.closest('button')) steer(e.clientX < W / 2 ? -1 : 1);
+});
+addEventListener('keydown', e => {
+  if (e.repeat) return;
+  if (e.code === 'ArrowLeft' || e.code === 'KeyA') steer(-1);
+  if (e.code === 'ArrowRight' || e.code === 'KeyD') steer(1);
+});
+$('play').onclick = $('again').onclick = reset;
+$('share').onclick = () => {
+  const text = `Мой рекорд на четырёх полосах: ${best}. Сможешь побить?`;
+  const url = 'https://t.me/share/url?url=' + encodeURIComponent(APP_URL) + '&text=' + encodeURIComponent(text);
+  if (tgAt('6.1')) tg.openTelegramLink(url); else open(url, '_blank');
+};
+addEventListener('resize', resize);
+resize();
+$('best').textContent = 'Рекорд: ' + best;
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
